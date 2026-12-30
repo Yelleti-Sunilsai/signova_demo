@@ -1,0 +1,21 @@
+# Dependencies
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+
+# Local environment & logs
+*.local
+npm-debug.log*
+.DS_Store
+
+# Build output
+dist/
+dist-ssr/
+
+# Local environment & logs
+*.local
+npm-debug.log*
+.DS_Store

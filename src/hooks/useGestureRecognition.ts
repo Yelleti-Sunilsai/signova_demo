@@ -1,15 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 import {
+  buildSignMapping,
   RECOGNITION_DEFAULTS,
-  resolveGestureMapping,
 } from "@/config/gestures";
-import { MediaPipeGestureRecognizer } from "@/services/mediapipeRecognizer";
-import type {
-  GestureMapping,
-  GestureRecognizerAdapter,
-  SystemStatus,
-} from "@/types/recognition";
+import type { SignPrediction } from "@/services/sanketClassifier";
+import type { FrameArrays } from "@/services/sanketLandmarks";
+import { SanketSignRecognizer } from "@/services/sanketRecognizer";
+import type { GestureMapping, SystemStatus } from "@/types/recognition";
 import { clearOverlayCanvas, drawHandLandmarks } from "@/utils/handOverlay";
 
 export interface UseGestureRecognitionOptions {
@@ -23,7 +21,6 @@ export interface UseGestureRecognitionOptions {
     mapping: GestureMapping;
     confidence: number;
   }) => void;
-  recognizerAdapter?: GestureRecognizerAdapter;
 }
 
 export interface LiveRecognitionState {
@@ -34,8 +31,9 @@ export interface LiveRecognitionState {
   detectedGestureLabel: string;
   recognizedWord: string;
   confidence: number;
-  stabilityProgress: number; // 0 to 1 while holding a gesture before acceptance
+  stabilityProgress: number;
   lastAcceptedMapping: GestureMapping | null;
+  topPredictions: SignPrediction[];
 }
 
 export function useGestureRecognition({
@@ -46,11 +44,12 @@ export function useGestureRecognition({
   hasCameraError,
   showLandmarks,
   onGestureAccepted,
-  recognizerAdapter,
 }: UseGestureRecognitionOptions): LiveRecognitionState {
-  const adapterRef = useRef<GestureRecognizerAdapter>(
-    recognizerAdapter ?? new MediaPipeGestureRecognizer()
-  );
+  const recognizerRef = useRef<SanketSignRecognizer | null>(null);
+  if (!recognizerRef.current) {
+    recognizerRef.current = new SanketSignRecognizer();
+  }
+
   const onAcceptedRef = useRef(onGestureAccepted);
   onAcceptedRef.current = onGestureAccepted;
 
@@ -70,22 +69,31 @@ export function useGestureRecognition({
     confidence: 0,
     stabilityProgress: 0,
     lastAcceptedMapping: null,
+    topPredictions: [],
   });
 
-  // Refs for temporal stability & hold-suppression state machine
+  // Temporal sequence buffer & worker classification refs
+  const frameBufferRef = useRef<FrameArrays[]>([]);
+  const lastSampleTimeRef = useRef<number>(0);
+  const lastClassifyTimeRef = useRef<number>(0);
+  const classifyInFlightRef = useRef<boolean>(false);
+  const latestTop5Ref = useRef<SignPrediction[]>([]);
+
+  // Stability & hold-suppression state machine
   const candidateGestureRef = useRef<string | null>(null);
   const candidateSinceRef = useRef<number>(0);
   const activeHeldGestureRef = useRef<string | null>(null);
-  const neutralSinceRef = useRef<number>(0);
+  const noHandSinceRef = useRef<number>(0);
   const lastProcessedFrameRef = useRef<number>(0);
   const lastVideoTimeRef = useRef<number>(-1);
 
-  // Initialize AI model on mount
+  // Initialize PoseLandmarker + HandLandmarker + Sanket ONNX Worker on mount
   useEffect(() => {
     let cancelled = false;
-    const adapter = adapterRef.current;
+    const recognizer = recognizerRef.current ?? new SanketSignRecognizer();
+    recognizerRef.current = recognizer;
 
-    adapter
+    recognizer
       .initialize()
       .then(() => {
         if (cancelled) return;
@@ -97,25 +105,31 @@ export function useGestureRecognition({
         setModelError(
           err instanceof Error
             ? err.message
-            : "Failed to load the MediaPipe Gesture Recognizer model."
+            : "Failed to load Pose, Hand, or Sanket ONNX models."
         );
       });
 
     return () => {
       cancelled = true;
-      adapter.dispose();
+      recognizer.dispose();
+      recognizerRef.current = null;
     };
   }, []);
 
   const resetTemporalState = useCallback(() => {
+    frameBufferRef.current = [];
+    lastSampleTimeRef.current = 0;
+    lastClassifyTimeRef.current = 0;
+    classifyInFlightRef.current = false;
+    latestTop5Ref.current = [];
     candidateGestureRef.current = null;
     candidateSinceRef.current = 0;
     activeHeldGestureRef.current = null;
-    neutralSinceRef.current = 0;
+    noHandSinceRef.current = 0;
     lastVideoTimeRef.current = -1;
   }, []);
 
-  // Sync non-streaming status transitions (camera off / initializing / error)
+  // Sync non-streaming status transitions
   useEffect(() => {
     if (hasCameraError) {
       resetTemporalState();
@@ -128,6 +142,7 @@ export function useGestureRecognition({
         recognizedWord: "Camera unavailable",
         confidence: 0,
         stabilityProgress: 0,
+        topPredictions: [],
       }));
       return;
     }
@@ -151,9 +166,10 @@ export function useGestureRecognition({
         detectedGestureLabel: "None",
         recognizedWord: modelReady
           ? "Start camera to translate"
-          : "Loading AI model...",
+          : "Loading AI models...",
         confidence: 0,
         stabilityProgress: 0,
+        topPredictions: [],
       }));
     }
   }, [
@@ -165,16 +181,18 @@ export function useGestureRecognition({
     resetTemporalState,
   ]);
 
-  // Main throttled recognition loop
+  // Main throttled detection + 5fps sequence classification loop
   useEffect(() => {
     if (!isCameraActive || !modelReady) {
       return;
     }
 
+    let cancelled = false;
     let rafId = 0;
     const minFrameIntervalMs = 1000 / RECOGNITION_DEFAULTS.targetInferenceFps;
 
     const tick = (now: number) => {
+      if (cancelled) return;
       rafId = requestAnimationFrame(tick);
 
       if (now - lastProcessedFrameRef.current < minFrameIntervalMs) {
@@ -183,18 +201,17 @@ export function useGestureRecognition({
 
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      if (!video || video.readyState < 2 || video.videoWidth === 0) {
+      const recognizer = recognizerRef.current;
+      if (!video || !recognizer || video.readyState < 2 || video.videoWidth === 0) {
         return;
       }
 
-      // Skip duplicate video frames
       if (video.currentTime === lastVideoTimeRef.current) {
         return;
       }
       lastVideoTimeRef.current = video.currentTime;
       lastProcessedFrameRef.current = now;
 
-      // Keep overlay canvas matched to video resolution
       if (
         canvas &&
         (canvas.width !== video.videoWidth ||
@@ -204,28 +221,32 @@ export function useGestureRecognition({
         canvas.height = video.videoHeight;
       }
 
-      const frame = adapterRef.current.recognizeVideoFrame(video, now);
-      const handsCount = frame.hands.length;
+      const detection = recognizer.detectFrame(video, now);
+      const handsCount = detection.hands.length;
 
-      // Case 1: No hand detected
+      // Case 1: No hands detected
       if (handsCount === 0) {
         if (showLandmarksRef.current) {
+          drawHandLandmarks(canvas, [], {
+            mirrored: true,
+            poseLandmarks: detection.poseLandmarks,
+          });
+        } else {
           clearOverlayCanvas(canvas);
         }
 
         candidateGestureRef.current = null;
         candidateSinceRef.current = 0;
 
-        if (activeHeldGestureRef.current !== null) {
-          if (neutralSinceRef.current === 0) {
-            neutralSinceRef.current = now;
-          } else if (
-            now - neutralSinceRef.current >=
-            RECOGNITION_DEFAULTS.resetDurationMs
-          ) {
-            activeHeldGestureRef.current = null;
-            neutralSinceRef.current = 0;
-          }
+        if (noHandSinceRef.current === 0) {
+          noHandSinceRef.current = now;
+        } else if (
+          now - noHandSinceRef.current >=
+          RECOGNITION_DEFAULTS.resetDurationMs
+        ) {
+          frameBufferRef.current = [];
+          latestTop5Ref.current = [];
+          activeHeldGestureRef.current = null;
         }
 
         setLiveState((prev) => ({
@@ -236,62 +257,109 @@ export function useGestureRecognition({
           recognizedWord: "Show hand in frame",
           confidence: 0,
           stabilityProgress: 0,
+          topPredictions: [],
         }));
         return;
       }
 
-      // Hand(s) detected
-      const top = frame.topGesture;
-      const rawName = top?.gestureName ?? "None";
-      const confidence = top?.confidence ?? 0;
-      const mapping = resolveGestureMapping(rawName);
-      const threshold =
-        mapping?.minConfidence ?? RECOGNITION_DEFAULTS.minConfidence;
+      // Hands detected: reset no-hand timer
+      noHandSinceRef.current = 0;
 
-      const isRecognizedMapped =
-        mapping !== null && confidence >= threshold;
+      // Sample 75-landmark frame at 5 fps (every 200 ms) for the temporal Transformer
+      if (
+        now - lastSampleTimeRef.current >=
+        RECOGNITION_DEFAULTS.sampleIntervalMs
+      ) {
+        lastSampleTimeRef.current = now;
+        const nextBuffer = [...frameBufferRef.current, detection.frameArrays];
+        if (nextBuffer.length > RECOGNITION_DEFAULTS.maxWindowFrames) {
+          nextBuffer.shift();
+        }
+        frameBufferRef.current = nextBuffer;
+      }
+
+      // Trigger async ONNX classification in Web Worker when ready
+      const buffer = frameBufferRef.current;
+      if (
+        buffer.length >= RECOGNITION_DEFAULTS.minWindowFrames &&
+        !classifyInFlightRef.current &&
+        now - lastClassifyTimeRef.current >=
+          RECOGNITION_DEFAULTS.classifyIntervalMs
+      ) {
+        classifyInFlightRef.current = true;
+        lastClassifyTimeRef.current = now;
+        const snapshot = [...buffer];
+
+        recognizer
+          .classifyFrames(snapshot)
+          .then((res) => {
+            if (cancelled) return;
+            latestTop5Ref.current = res?.top5 ?? [];
+          })
+          .catch(() => {
+            if (cancelled) return;
+            latestTop5Ref.current = [];
+          })
+          .finally(() => {
+            classifyInFlightRef.current = false;
+          });
+      }
+
+      const top = latestTop5Ref.current[0] ?? null;
+      const confidence = top?.probability ?? 0;
+      const isRecognized =
+        top !== null && confidence >= RECOGNITION_DEFAULTS.minConfidence;
 
       if (showLandmarksRef.current) {
-        drawHandLandmarks(canvas, frame.hands, {
+        drawHandLandmarks(canvas, detection.hands, {
           mirrored: true,
-          recognized: isRecognizedMapped,
+          recognized: isRecognized,
+          poseLandmarks: detection.poseLandmarks,
         });
       } else {
         clearOverlayCanvas(canvas);
       }
 
-      // Case 2: Unmapped or "None" gesture -> "Gesture not recognized"
-      if (mapping === null) {
-        candidateGestureRef.current = null;
-        candidateSinceRef.current = 0;
-
-        if (activeHeldGestureRef.current !== null) {
-          if (neutralSinceRef.current === 0) {
-            neutralSinceRef.current = now;
-          } else if (
-            now - neutralSinceRef.current >=
-            RECOGNITION_DEFAULTS.resetDurationMs
-          ) {
-            activeHeldGestureRef.current = null;
-            neutralSinceRef.current = 0;
-          }
-        }
-
+      // Case 2: Still collecting initial frames or missing shoulders
+      if (buffer.length < RECOGNITION_DEFAULTS.minWindowFrames) {
         setLiveState((prev) => ({
           ...prev,
           status: "detecting-hands",
           handsCount,
-          detectedGestureLabel:
-            rawName === "None" ? "Unclassified hand pose" : rawName,
-          recognizedWord: "Gesture not recognized",
-          confidence,
-          stabilityProgress: 0,
+          detectedGestureLabel: detection.hasShoulders
+            ? "Buffering sign motion..."
+            : "Hands detected (show shoulders)",
+          recognizedWord: detection.hasShoulders
+            ? "Tracking sign..."
+            : "Show shoulders & hands",
+          confidence: 0,
+          stabilityProgress:
+            buffer.length / RECOGNITION_DEFAULTS.minWindowFrames,
+          topPredictions: latestTop5Ref.current,
         }));
         return;
       }
 
-      // Case 3: Mapped gesture but below confidence threshold
-      if (confidence < threshold) {
+      if (!top) {
+        setLiveState((prev) => ({
+          ...prev,
+          status: "detecting-hands",
+          handsCount,
+          detectedGestureLabel: detection.hasShoulders
+            ? "Analyzing sign..."
+            : "Show shoulders in frame",
+          recognizedWord: detection.hasShoulders
+            ? "Analyzing..."
+            : "Show shoulders & hands",
+          confidence: 0,
+          stabilityProgress: 0,
+          topPredictions: [],
+        }));
+        return;
+      }
+
+      // Case 3: Prediction below confidence threshold
+      if (confidence < RECOGNITION_DEFAULTS.minConfidence) {
         candidateGestureRef.current = null;
         candidateSinceRef.current = 0;
 
@@ -299,18 +367,18 @@ export function useGestureRecognition({
           ...prev,
           status: "low-confidence",
           handsCount,
-          detectedGestureLabel: mapping.displayName,
-          recognizedWord: "Low confidence — hold steady",
+          detectedGestureLabel: top.name,
+          recognizedWord: "Low confidence — hold or repeat sign",
           confidence,
           stabilityProgress: 0,
+          topPredictions: latestTop5Ref.current,
         }));
         return;
       }
 
-      // Case 4: Valid mapped gesture above threshold
-      neutralSinceRef.current = 0;
+      // Case 4: Valid ISL sign above threshold
+      const mapping = buildSignMapping(top.label, top.name);
 
-      // If this exact gesture is already accepted & being held, suppress re-trigger
       if (activeHeldGestureRef.current === mapping.modelGesture) {
         setLiveState((prev) => ({
           ...prev,
@@ -321,11 +389,11 @@ export function useGestureRecognition({
           confidence,
           stabilityProgress: 1,
           lastAcceptedMapping: mapping,
+          topPredictions: latestTop5Ref.current,
         }));
         return;
       }
 
-      // Track stability window before accepting
       if (candidateGestureRef.current !== mapping.modelGesture) {
         candidateGestureRef.current = mapping.modelGesture;
         candidateSinceRef.current = now;
@@ -352,6 +420,7 @@ export function useGestureRecognition({
           confidence,
           stabilityProgress: 1,
           lastAcceptedMapping: mapping,
+          topPredictions: latestTop5Ref.current,
         });
       } else {
         setLiveState((prev) => ({
@@ -362,6 +431,7 @@ export function useGestureRecognition({
           recognizedWord: mapping.word,
           confidence,
           stabilityProgress: progress,
+          topPredictions: latestTop5Ref.current,
         }));
       }
     };
@@ -369,6 +439,7 @@ export function useGestureRecognition({
     rafId = requestAnimationFrame(tick);
 
     return () => {
+      cancelled = true;
       cancelAnimationFrame(rafId);
     };
   }, [isCameraActive, modelReady, videoRef, canvasRef]);

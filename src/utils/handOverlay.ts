@@ -1,4 +1,4 @@
-import type { DetectedHand } from "@/types/recognition";
+import type { DetectedHand, NormalizedLandmarkPoint } from "@/types/recognition";
 
 /**
  * Standard 21-landmark hand skeleton connections (MediaPipe Hand topology).
@@ -44,14 +44,27 @@ export function clearOverlayCanvas(canvas: HTMLCanvasElement | null): void {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 }
 
+const UPPER_BODY_CONNECTIONS: ReadonlyArray<readonly [number, number]> = [
+  [11, 12], // shoulders
+  [11, 13], // left upper arm
+  [13, 15], // left forearm
+  [12, 14], // right upper arm
+  [14, 16], // right forearm
+];
+
 /**
  * Draws hand skeleton connections and landmark joints without obstructing the video feed.
+ * Optionally draws subtle upper-body pose connections (shoulders & arms).
  * Coordinates are mirrored horizontally to match the front-facing mirrored webcam view.
  */
 export function drawHandLandmarks(
   canvas: HTMLCanvasElement | null,
   hands: DetectedHand[],
-  options: { mirrored?: boolean; recognized?: boolean } = {}
+  options: {
+    mirrored?: boolean;
+    recognized?: boolean;
+    poseLandmarks?: NormalizedLandmarkPoint[] | null;
+  } = {}
 ): void {
   if (!canvas) return;
   const ctx = canvas.getContext("2d");
@@ -60,9 +73,26 @@ export function drawHandLandmarks(
   const { width, height } = canvas;
   ctx.clearRect(0, 0, width, height);
 
+  const mirrored = options.mirrored ?? true;
+
+  // Draw subtle upper-body pose guide if available
+  if (options.poseLandmarks && options.poseLandmarks.length >= 17) {
+    ctx.strokeStyle = "rgba(168, 181, 160, 0.32)";
+    ctx.lineWidth = 1.75;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    for (const [startIdx, endIdx] of UPPER_BODY_CONNECTIONS) {
+      const a = options.poseLandmarks[startIdx];
+      const b = options.poseLandmarks[endIdx];
+      if (!a || !b) continue;
+      ctx.moveTo((mirrored ? 1 - a.x : a.x) * width, a.y * height);
+      ctx.lineTo((mirrored ? 1 - b.x : b.x) * width, b.y * height);
+    }
+    ctx.stroke();
+  }
+
   if (hands.length === 0) return;
 
-  const mirrored = options.mirrored ?? true;
   const lineColor = options.recognized
     ? "rgba(168, 181, 160, 0.92)"
     : "rgba(242, 240, 233, 0.78)";

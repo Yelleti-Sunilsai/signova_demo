@@ -10,6 +10,9 @@ export default defineConfig({
     },
   },
   optimizeDeps: {
-    exclude: ["@mediapipe/tasks-vision"],
+    exclude: ["@mediapipe/tasks-vision", "onnxruntime-web"],
+  },
+  worker: {
+    format: "es",
   },
 });

@@ -4,21 +4,32 @@ import { Button } from "@/components/ui/button";
 interface NavbarProps {
   theme: "light" | "dark";
   onToggleTheme: () => void;
+  activeRoute: "home" | "practice";
+  onNavigate: (route: "home" | "practice", hash?: string) => void;
 }
 
-const NAV_LINKS = [
-  { label: "Home", href: "#home" },
-  { label: "Live Translator", href: "#translator" },
-  { label: "How It Works", href: "#how-it-works" },
-  { label: "About Project", href: "#about" },
+const HOME_LINKS = [
+  { label: "Home", hash: "#home" },
+  { label: "Live Translator", hash: "#translator" },
+  { label: "How It Works", hash: "#how-it-works" },
+  { label: "About Project", hash: "#about" },
 ];
 
-export function Navbar({ theme, onToggleTheme }: NavbarProps) {
+export function Navbar({
+  theme,
+  onToggleTheme,
+  activeRoute,
+  onNavigate,
+}: NavbarProps) {
   return (
     <header className="sticky top-0 z-40 border-b border-border/80 bg-background/85 backdrop-blur-md">
       <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8">
         <a
-          href="#home"
+          href="/"
+          onClick={(e) => {
+            e.preventDefault();
+            onNavigate("home", "#home");
+          }}
           className="flex items-center gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-lg"
         >
           <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-signova-bg text-signova-accent border border-signova-secondary/40 dark:bg-signova-accent dark:text-signova-bg">
@@ -52,18 +63,46 @@ export function Navbar({ theme, onToggleTheme }: NavbarProps) {
           aria-label="Primary Navigation"
           className="hidden md:flex items-center gap-1"
         >
-          {NAV_LINKS.map((link) => (
+          {HOME_LINKS.map((link) => (
             <a
-              key={link.href}
-              href={link.href}
+              key={link.hash}
+              href={`/${link.hash}`}
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigate("home", link.hash);
+              }}
               className="rounded-lg px-3.5 py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-secondary/70 hover:text-foreground"
             >
               {link.label}
             </a>
           ))}
+          <a
+            href="/practice"
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigate("practice");
+            }}
+            className={`rounded-lg px-3.5 py-2 text-sm font-medium transition-colors ${
+              activeRoute === "practice"
+                ? "bg-secondary text-foreground font-semibold"
+                : "text-muted-foreground hover:bg-secondary/70 hover:text-foreground"
+            }`}
+          >
+            Practice
+          </a>
         </nav>
 
         <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() =>
+              onNavigate(activeRoute === "practice" ? "home" : "practice")
+            }
+            className="md:hidden"
+          >
+            {activeRoute === "practice" ? "Translator" : "Practice"}
+          </Button>
           <Button
             variant="outline"
             size="icon"
@@ -81,8 +120,13 @@ export function Navbar({ theme, onToggleTheme }: NavbarProps) {
               <Moon className="h-4 w-4" />
             )}
           </Button>
-          <Button asChild size="sm" variant="accent" className="hidden sm:inline-flex">
-            <a href="#translator">Start Translating</a>
+          <Button
+            size="sm"
+            variant="accent"
+            className="hidden sm:inline-flex"
+            onClick={() => onNavigate("practice")}
+          >
+            Practice Signs
           </Button>
         </div>
       </div>

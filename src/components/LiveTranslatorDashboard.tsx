@@ -29,8 +29,8 @@ import {
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import {
+  QUICK_TEST_SIGNS,
   RECOGNITION_DEFAULTS,
-  SUPPORTED_DEMO_GESTURES_LIST,
 } from "@/config/gestures";
 import { useGestureRecognition } from "@/hooks/useGestureRecognition";
 import { useWebcam } from "@/hooks/useWebcam";
@@ -231,7 +231,7 @@ export function LiveTranslatorDashboard({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Badge variant="outline" className="font-mono text-[11px]">
-              Demo Vocabulary: 7 Signs (MediaPipe)
+              ISL Vocabulary: 262 Signs (Sanket ONNX)
             </Badge>
             <StatusBadge status={recognition.status} />
           </div>
@@ -260,7 +260,7 @@ export function LiveTranslatorDashboard({
               <div>
                 <CardTitle>Webcam Vision Feed</CardTitle>
                 <CardDescription className="mt-1">
-                  Front-facing camera with 21-point hand landmark overlay
+                  Front-facing camera with Pose + 21-point hand landmark overlay
                 </CardDescription>
               </div>
               <Badge
@@ -732,7 +732,7 @@ export function LiveTranslatorDashboard({
                   Manual Word Selection (Testing)
                 </p>
                 <div className="flex flex-wrap gap-2">
-                  {SUPPORTED_DEMO_GESTURES_LIST.map((g) => (
+                  {QUICK_TEST_SIGNS.map((g) => (
                     <Button
                       key={g.modelGesture}
                       size="sm"
