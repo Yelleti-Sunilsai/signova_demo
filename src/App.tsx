@@ -7,11 +7,27 @@ import { Navbar } from "@/components/Navbar";
 import { PracticePage } from "@/components/PracticePage";
 import { speechService } from "@/services/speechService";
 
-type PageRoute = "home" | "practice";
+export type AppRoute =
+  | { page: "home" }
+  | { page: "practice"; slug: string | null; sentenceQuery: string | null };
 
-function readRouteFromPath(): PageRoute {
-  if (typeof window === "undefined") return "home";
-  return window.location.pathname.startsWith("/practice") ? "practice" : "home";
+function readRouteFromPath(): AppRoute {
+  if (typeof window === "undefined") return { page: "home" };
+  const pathname = window.location.pathname.replace(/\/+$/, "") || "/";
+  if (pathname === "/practice") {
+    return { page: "practice", slug: null, sentenceQuery: null };
+  }
+  if (pathname.startsWith("/practice/")) {
+    const slug = decodeURIComponent(pathname.slice("/practice/".length));
+    const params = new URLSearchParams(window.location.search);
+    const sentenceQuery = params.get("q");
+    return {
+      page: "practice",
+      slug: slug || null,
+      sentenceQuery,
+    };
+  }
+  return { page: "home" };
 }
 
 export function App() {
@@ -22,7 +38,7 @@ export function App() {
     return "dark";
   });
 
-  const [route, setRoute] = useState<PageRoute>(readRouteFromPath);
+  const [route, setRoute] = useState<AppRoute>(readRouteFromPath);
   const [autoStartSignal, setAutoStartSignal] = useState(0);
 
   useEffect(() => {
@@ -45,15 +61,14 @@ export function App() {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   };
 
-  const navigateTo = (nextRoute: PageRoute, hash?: string) => {
-    const targetUrl =
-      nextRoute === "practice" ? "/practice" : hash ? `/${hash}` : "/";
+  const navigateHome = (hash?: string) => {
+    const targetUrl = hash ? `/${hash}` : "/";
     if (window.location.pathname + window.location.hash !== targetUrl) {
       window.history.pushState({}, "", targetUrl);
     }
-    setRoute(nextRoute);
+    setRoute({ page: "home" });
 
-    if (nextRoute === "home" && hash) {
+    if (hash) {
       window.setTimeout(() => {
         document
           .getElementById(hash.replace("#", ""))
@@ -64,9 +79,30 @@ export function App() {
     }
   };
 
+  const navigatePractice = (
+    slug: string | null = null,
+    sentenceQuery: string | null = null
+  ) => {
+    let targetUrl = "/practice";
+    if (slug) {
+      targetUrl = `/practice/${encodeURIComponent(slug)}`;
+      if (slug === "sentence" && sentenceQuery) {
+        targetUrl += `?q=${encodeURIComponent(sentenceQuery)}`;
+      }
+    }
+    if (
+      window.location.pathname + window.location.search !==
+      targetUrl
+    ) {
+      window.history.pushState({}, "", targetUrl);
+    }
+    setRoute({ page: "practice", slug, sentenceQuery });
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
   const handleStartTranslating = () => {
     speechService.unlock();
-    navigateTo("home", "#translator");
+    navigateHome("#translator");
     setAutoStartSignal((n) => n + 1);
   };
 
@@ -75,13 +111,17 @@ export function App() {
       <Navbar
         theme={theme}
         onToggleTheme={handleToggleTheme}
-        activeRoute={route}
-        onNavigate={navigateTo}
+        activeRoute={route.page}
+        onNavigateHome={navigateHome}
+        onNavigatePractice={() => navigatePractice(null)}
       />
       <main className="flex-1">
-        {route === "practice" ? (
+        {route.page === "practice" ? (
           <PracticePage
-            onBackToTranslator={() => navigateTo("home", "#translator")}
+            slug={route.slug}
+            sentenceQuery={route.sentenceQuery}
+            onNavigatePractice={navigatePractice}
+            onBackToTranslator={() => navigateHome("#translator")}
           />
         ) : (
           <>

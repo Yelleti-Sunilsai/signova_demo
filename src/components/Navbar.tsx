@@ -5,7 +5,8 @@ interface NavbarProps {
   theme: "light" | "dark";
   onToggleTheme: () => void;
   activeRoute: "home" | "practice";
-  onNavigate: (route: "home" | "practice", hash?: string) => void;
+  onNavigateHome: (hash?: string) => void;
+  onNavigatePractice: () => void;
 }
 
 const HOME_LINKS = [
@@ -19,7 +20,8 @@ export function Navbar({
   theme,
   onToggleTheme,
   activeRoute,
-  onNavigate,
+  onNavigateHome,
+  onNavigatePractice,
 }: NavbarProps) {
   return (
     <header className="sticky top-0 z-40 border-b border-border/80 bg-background/85 backdrop-blur-md">
@@ -28,7 +30,7 @@ export function Navbar({
           href="/"
           onClick={(e) => {
             e.preventDefault();
-            onNavigate("home", "#home");
+            onNavigateHome("#home");
           }}
           className="flex items-center gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-lg"
         >
@@ -69,7 +71,7 @@ export function Navbar({
               href={`/${link.hash}`}
               onClick={(e) => {
                 e.preventDefault();
-                onNavigate("home", link.hash);
+                onNavigateHome(link.hash);
               }}
               className="rounded-lg px-3.5 py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-secondary/70 hover:text-foreground"
             >
@@ -80,7 +82,7 @@ export function Navbar({
             href="/practice"
             onClick={(e) => {
               e.preventDefault();
-              onNavigate("practice");
+              onNavigatePractice();
             }}
             className={`rounded-lg px-3.5 py-2 text-sm font-medium transition-colors ${
               activeRoute === "practice"
@@ -97,7 +99,9 @@ export function Navbar({
             variant="outline"
             size="sm"
             onClick={() =>
-              onNavigate(activeRoute === "practice" ? "home" : "practice")
+              activeRoute === "practice"
+                ? onNavigateHome("#translator")
+                : onNavigatePractice()
             }
             className="md:hidden"
           >
@@ -124,7 +128,7 @@ export function Navbar({
             size="sm"
             variant="accent"
             className="hidden sm:inline-flex"
-            onClick={() => onNavigate("practice")}
+            onClick={onNavigatePractice}
           >
             Practice Signs
           </Button>

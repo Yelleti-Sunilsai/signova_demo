@@ -23,7 +23,26 @@ import { speechService } from "@/services/speechService";
 import { clearOverlayCanvas, drawHandLandmarks } from "@/utils/handOverlay";
 
 interface PracticePageProps {
+  slug: string | null;
+  sentenceQuery: string | null;
+  onNavigatePractice: (
+    slug: string | null,
+    sentenceQuery?: string | null
+  ) => void;
   onBackToTranslator: () => void;
+}
+
+interface SignCatalogItem {
+  slug: string;
+  label: string;
+  name: string;
+}
+
+interface SignEndpointData {
+  mode: "sign" | "sentence";
+  slug: string;
+  title: string;
+  words: string[];
 }
 
 type CheckPhase =
@@ -49,29 +68,128 @@ const POPULAR_SIGNS = [
   "you",
 ];
 
-export function PracticePage({ onBackToTranslator }: PracticePageProps) {
-  const allSignNames = useMemo(
-    () => Array.from(new Set(ISL_CLASSES.map((c) => cleanSignLabel(c)))),
-    []
-  );
+function toSignSlug(text: string): string {
+  return text
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
 
-  const [viewMode, setViewMode] = useState<"practice" | "browse">("practice");
-  const [selectedInput, setSelectedInput] = useState("Hello");
+function buildLocalCatalog(): SignCatalogItem[] {
+  const seen = new Set<string>();
+  const list: SignCatalogItem[] = [];
+  for (const label of ISL_CLASSES) {
+    const name = cleanSignLabel(label);
+    const slug = toSignSlug(name);
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+    list.push({ slug, label, name });
+  }
+  return list;
+}
+
+export function PracticePage({
+  slug,
+  sentenceQuery,
+  onNavigatePractice,
+  onBackToTranslator,
+}: PracticePageProps) {
+  const fallbackCatalog = useMemo(() => buildLocalCatalog(), []);
+  const [catalog, setCatalog] = useState<SignCatalogItem[]>(fallbackCatalog);
+  const [activeSign, setActiveSign] = useState<SignEndpointData | null>(null);
+  const [apiLoading, setApiLoading] = useState(false);
+
   const [sentenceDraft, setSentenceDraft] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
 
-  const practiceWords = useMemo(() => {
-    const parts = selectedInput
-      .trim()
-      .split(/\s+/)
-      .filter(Boolean);
-    // Keep multi-word sign names like "How are you" intact when selected from list
-    const exactMatch = allSignNames.find(
-      (n) => n.toLowerCase() === selectedInput.trim().toLowerCase()
-    );
-    if (exactMatch) return [exactMatch];
-    return parts.length > 0 ? parts : ["Hello"];
-  }, [selectedInput, allSignNames]);
+  // Load full catalog from GET /api/signs
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/signs")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data?.signs?.length) {
+          setCatalog(data.signs);
+        }
+      })
+      .catch(() => {
+        // Keep local fallback catalog
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Load specific sign/sentence from GET /api/signs/:slug or /api/signs/sentence?q=...
+  useEffect(() => {
+    if (!slug) {
+      setActiveSign(null);
+      return;
+    }
+
+    let cancelled = false;
+    setApiLoading(true);
+    setCheckPhase({ kind: "idle" });
+
+    const endpoint =
+      slug === "sentence"
+        ? `/api/signs/sentence?q=${encodeURIComponent(sentenceQuery || "")}`
+        : `/api/signs/${encodeURIComponent(slug)}`;
+
+    fetch(endpoint)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: SignEndpointData | null) => {
+        if (cancelled) return;
+        if (data && Array.isArray(data.words) && data.words.length > 0) {
+          setActiveSign(data);
+        } else {
+          // Local fallback if endpoint unavailable
+          if (slug === "sentence") {
+            const title = (sentenceQuery || "Hello").trim();
+            setActiveSign({
+              mode: "sentence",
+              slug: "sentence",
+              title,
+              words: title.split(/\s+/).filter(Boolean),
+            });
+          } else {
+            const found = fallbackCatalog.find((c) => c.slug === slug);
+            const title = found?.name ?? slug.replace(/-/g, " ");
+            setActiveSign({
+              mode: "sign",
+              slug,
+              title,
+              words: [title],
+            });
+          }
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        const found = fallbackCatalog.find((c) => c.slug === slug);
+        const title =
+          slug === "sentence"
+            ? (sentenceQuery || "Hello").trim()
+            : found?.name ?? slug.replace(/-/g, " ");
+        setActiveSign({
+          mode: slug === "sentence" ? "sentence" : "sign",
+          slug,
+          title,
+          words:
+            slug === "sentence"
+              ? title.split(/\s+/).filter(Boolean)
+              : [title],
+        });
+      })
+      .finally(() => {
+        if (!cancelled) setApiLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [slug, sentenceQuery, fallbackCatalog]);
 
   const {
     videoRef,
@@ -136,7 +254,7 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
 
   // Live Pose + Hand overlay loop when camera is active
   useEffect(() => {
-    if (!isCameraActive || !modelReady) {
+    if (!isCameraActive || !modelReady || !slug) {
       clearOverlayCanvas(canvasRef.current);
       setHandsCount(0);
       return;
@@ -180,13 +298,9 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
         poseLandmarks: detection.poseLandmarks,
       });
 
-      if (isRecordingRef.current && now - lastSampleMsMs() >= 200) {
+      if (isRecordingRef.current && now - lastSampleMsRef.current >= 200) {
         lastSampleMsRef.current = now;
         capturedFramesRef.current.push(detection.frameArrays);
-      }
-
-      function lastSampleMsMs() {
-        return lastSampleMsRef.current;
       }
     };
 
@@ -195,7 +309,7 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
       cancelled = true;
       cancelAnimationFrame(rafId);
     };
-  }, [isCameraActive, modelReady, videoRef]);
+  }, [isCameraActive, modelReady, slug, videoRef]);
 
   const speak = useCallback((text: string) => {
     speechService.unlock();
@@ -207,8 +321,11 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
     });
   }, []);
 
+  const practiceWords = activeSign?.words ?? ["Hello"];
+  const practiceTitle = activeSign?.title ?? "Loading...";
+
   const startThreeSecondCheck = () => {
-    if (!isCameraActive || !modelReady) return;
+    if (!isCameraActive || !modelReady || !activeSign) return;
     clearTimers();
     speechService.unlock();
 
@@ -296,42 +413,31 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
 
   const filteredSigns = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return allSignNames;
-    return allSignNames.filter((name) => name.toLowerCase().includes(q));
-  }, [allSignNames, searchQuery]);
-
-  const handleSelectSign = (sign: string) => {
-    setSelectedInput(sign);
-    setCheckPhase({ kind: "idle" });
-    setViewMode("practice");
-  };
+    if (!q) return catalog;
+    return catalog.filter((item) => item.name.toLowerCase().includes(q));
+  }, [catalog, searchQuery]);
 
   const handlePracticeSentence = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!sentenceDraft.trim()) return;
-    setSelectedInput(sentenceDraft.trim());
-    setCheckPhase({ kind: "idle" });
-    setViewMode("practice");
+    const cleaned = sentenceDraft.trim();
+    if (!cleaned) return;
+    onNavigatePractice("sentence", cleaned);
   };
 
-  if (viewMode === "browse") {
+  // 1. /practice -> Hub / All Signs & Sentence Picker
+  if (!slug) {
     return (
       <section className="mx-auto max-w-6xl px-4 py-10 sm:px-6 lg:px-8 space-y-6">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <button
-              type="button"
-              onClick={() => setViewMode("practice")}
-              className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground"
-            >
-              <ArrowLeft className="h-4 w-4" />
-              Back to practice
-            </button>
-            <h1 className="font-display text-3xl font-bold tracking-tight mt-2">
-              All ISL Signs ({allSignNames.length})
+            <Badge variant="outline" className="font-mono text-[11px] mb-2">
+              /practice · {catalog.length} ISL Signs
+            </Badge>
+            <h1 className="font-display text-3xl font-bold tracking-tight">
+              Practice Indian Sign Language
             </h1>
             <p className="text-sm text-muted-foreground mt-1">
-              Pick any word to see the animated signer and practice with your webcam, or enter a custom sentence.
+              Choose any word below or type a sentence to open its dedicated animator & webcam practice page.
             </p>
           </div>
           <Button variant="outline" onClick={onBackToTranslator}>
@@ -339,7 +445,7 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
           </Button>
         </div>
 
-        {/* Custom Sentence Input */}
+        {/* Custom Sentence Input -> opens /practice/sentence?q=... */}
         <form
           onSubmit={handlePracticeSentence}
           className="flex flex-col gap-2 sm:flex-row"
@@ -348,14 +454,32 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
             type="text"
             value={sentenceDraft}
             onChange={(e) => setSentenceDraft(e.target.value)}
-            placeholder="Type a sentence to animate (e.g. Hello Thank you)..."
+            placeholder="Type a sentence to practice (e.g. Hello Thank you)..."
             className="flex-1 rounded-xl border border-input bg-background px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
           />
           <Button type="submit" variant="accent" className="gap-2">
             <Sparkles className="h-4 w-4" />
-            Animate Sentence
+            Practice Sentence
           </Button>
         </form>
+
+        {/* Popular Signs */}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-mono uppercase tracking-wider text-muted-foreground">
+            Popular:
+          </span>
+          {POPULAR_SIGNS.map((sign) => (
+            <Button
+              key={sign}
+              size="sm"
+              variant="secondary"
+              onClick={() => onNavigatePractice(toSignSlug(sign))}
+              className="text-xs rounded-full"
+            >
+              {sign}
+            </Button>
+          ))}
+        </div>
 
         {/* Search Signs */}
         <div className="relative">
@@ -364,52 +488,54 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search 262 ISL signs..."
+            placeholder={`Search ${catalog.length} ISL signs...`}
             className="w-full rounded-xl border border-input bg-background pl-10 pr-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
           />
         </div>
 
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-          {filteredSigns.map((name) => (
-            <button
-              key={name}
-              type="button"
-              onClick={() => handleSelectSign(name)}
-              className={`rounded-xl border px-3.5 py-2.5 text-left text-sm font-medium transition-colors hover:border-signova-accent hover:bg-secondary/70 ${
-                selectedInput.toLowerCase() === name.toLowerCase()
-                  ? "border-signova-accent bg-secondary font-semibold"
-                  : "border-border bg-card"
-              }`}
+          {filteredSigns.map((item) => (
+            <a
+              key={item.slug}
+              href={`/practice/${item.slug}`}
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigatePractice(item.slug);
+              }}
+              className="rounded-xl border border-border bg-card px-3.5 py-2.5 text-left text-sm font-medium transition-colors hover:border-signova-accent hover:bg-secondary/70"
             >
-              {name}
-            </button>
+              {item.name}
+            </a>
           ))}
         </div>
       </section>
     );
   }
 
+  // 2. /practice/:slug or /practice/sentence?q=... -> Dedicated Sign / Sentence Page
   return (
     <section className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8 space-y-6">
-      {/* Header matching Sanket Practice layout */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <button
-            type="button"
-            onClick={() => setViewMode("browse")}
+          <a
+            href="/practice"
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigatePractice(null);
+            }}
             className="inline-flex items-center gap-1.5 text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
           >
             <ArrowLeft className="h-4 w-4" />
             All signs
-          </button>
+          </a>
           <div className="mt-2 flex flex-wrap items-center gap-3">
             <h1 className="font-display text-3xl sm:text-4xl font-extrabold tracking-tight">
-              {selectedInput}
+              {apiLoading ? "Loading..." : practiceTitle}
             </h1>
             <Button
               size="sm"
               variant="outline"
-              onClick={() => speak(selectedInput)}
+              onClick={() => speak(practiceTitle)}
               className="rounded-full gap-1.5"
             >
               <Volume2 className="h-3.5 w-3.5" />
@@ -418,7 +544,7 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
           </div>
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <Badge variant="outline" className="font-mono text-[11px]">
-              262-Sign Sanket ONNX Practice
+              /api/signs/{slug}
             </Badge>
             {practiceWords.length > 1 && (
               <Badge variant="accent" className="font-mono text-[11px]">
@@ -430,27 +556,25 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
 
         {/* Quick sign switcher */}
         <div className="flex flex-wrap gap-1.5">
-          {POPULAR_SIGNS.map((sign) => (
-            <Button
-              key={sign}
-              size="sm"
-              variant={
-                selectedInput.toLowerCase() === sign.toLowerCase()
-                  ? "accent"
-                  : "secondary"
-              }
-              onClick={() => handleSelectSign(sign)}
-              className="text-xs rounded-full"
-            >
-              {sign}
-            </Button>
-          ))}
+          {POPULAR_SIGNS.map((sign) => {
+            const targetSlug = toSignSlug(sign);
+            return (
+              <Button
+                key={sign}
+                size="sm"
+                variant={slug === targetSlug ? "accent" : "secondary"}
+                onClick={() => onNavigatePractice(targetSlug)}
+                className="text-xs rounded-full"
+              >
+                {sign}
+              </Button>
+            );
+          })}
         </div>
       </div>
 
       {/* Main Two-Column Stage: Copy the avatar | You */}
       <div className="grid gap-6 lg:grid-cols-2 items-start">
-        {/* LEFT: Copy the avatar */}
         <div className="space-y-3">
           <h2 className="font-display text-lg font-bold tracking-tight">
             Copy the avatar
@@ -458,7 +582,6 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
           <SignAvatarAnimator words={practiceWords} onSpeak={speak} />
         </div>
 
-        {/* RIGHT: You (Camera Checker) */}
         <div className="space-y-3">
           <h2 className="font-display text-lg font-bold tracking-tight">You</h2>
 
@@ -502,7 +625,7 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
                   </Button>
                   <Button
                     variant="outline"
-                    onClick={() => setViewMode("browse")}
+                    onClick={() => onNavigatePractice(null)}
                     className="border-signova-secondary text-signova-surface hover:bg-signova-secondary/40"
                   >
                     Browse all signs
@@ -535,7 +658,6 @@ export function PracticePage({ onBackToTranslator }: PracticePageProps) {
                   </span>
                 </div>
 
-                {/* Countdown / Recording Overlay */}
                 {checkPhase.kind === "countdown" && (
                   <div className="absolute inset-0 flex items-center justify-center bg-black/40 backdrop-blur-[1px]">
                     <span className="font-display text-5xl font-extrabold text-white drop-shadow">
